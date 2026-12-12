@@ -1,6 +1,5 @@
 
 import { useEffect, useRef, useState } from "react";
-import YouTube from "react-youtube";
 
 import {
     connectWebSocket,
@@ -11,53 +10,122 @@ import {
 
 import "./App.css";
 
-const API_URL = "http://localhost:8080";
+const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8080";
+
+// Load the YouTube IFrame API only once.
+let youtubeApiPromise = null;
+
+function loadYouTubeAPI() {
+    if (window.YT?.Player) {
+        return Promise.resolve(window.YT);
+    }
+
+    if (youtubeApiPromise) {
+        return youtubeApiPromise;
+    }
+
+    youtubeApiPromise = new Promise((resolve, reject) => {
+        const previousCallback = window.onYouTubeIframeAPIReady;
+
+        window.onYouTubeIframeAPIReady = () => {
+            if (previousCallback) previousCallback();
+            resolve(window.YT);
+        };
+
+        let script = document.querySelector(
+            'script[src="https://www.youtube.com/iframe_api"]'
+        );
+
+        if (!script) {
+            script = document.createElement("script");
+            script.src = "https://www.youtube.com/iframe_api";
+            script.async = true;
+            document.body.appendChild(script);
+        }
+
+        script.onerror = () => {
+            youtubeApiPromise = null;
+            reject(new Error("Unable to load YouTube IFrame API."));
+        };
+    });
+
+    return youtubeApiPromise;
+}
 
 function App() {
+    // Room state
     const [roomId, setRoomId] = useState("");
     const [username, setUsername] = useState("");
     const [connected, setConnected] = useState(false);
     const [role, setRole] = useState("");
 
+    // Video state
     const [videoState, setVideoState] = useState(null);
-    const [youtubeUrl, setYoutubeUrl] = useState("");
     const [videoId, setVideoId] = useState("");
+    const [youtubeUrl, setYoutubeUrl] = useState("");
 
+    // Chat state
     const [chatMessages, setChatMessages] = useState([]);
     const [chatInput, setChatInput] = useState("");
 
+    // UI state
     const [error, setError] = useState("");
     const [loading, setLoading] = useState(false);
 
+    // Player references
     const playerRef = useRef(null);
+    const playerContainerRef = useRef(null);
+
+    // Synchronization references
+    const videoStateRef = useRef(null);
+    const videoIdRef = useRef("");
+    const roleRef = useRef("");
+    const roomIdRef = useRef("");
+
     const applyingRemoteUpdate = useRef(false);
+    const remoteUpdateTimeout = useRef(null);
 
     const canControl = role === "HOST" || role === "MODERATOR";
 
-    // Extract YouTube video ID
+    // Keep refs synchronized with React state.
+    useEffect(() => {
+        roleRef.current = role;
+        roomIdRef.current = roomId;
+    }, [role, roomId]);
+
+    // Extract YouTube video ID from supported URLs.
     const extractVideoId = (url) => {
         try {
             const parsedUrl = new URL(url);
 
-            if (parsedUrl.hostname === "youtu.be") {
-                return parsedUrl.pathname.substring(1).split("/")[0];
+            const hostname = parsedUrl.hostname.toLowerCase();
+
+            if (hostname === "youtu.be") {
+                return parsedUrl.pathname.split("/")[1] || null;
             }
 
-            if (
-                ["www.youtube.com", "youtube.com", "m.youtube.com",
-                 "youtube-nocookie.com", "www.youtube-nocookie.com"]
-                    .includes(parsedUrl.hostname)
-            ) {
-                if (parsedUrl.pathname === "/watch") {
-                    return parsedUrl.searchParams.get("v");
-                }
+            const validHosts = [
+                "youtube.com",
+                "www.youtube.com",
+                "m.youtube.com",
+                "youtube-nocookie.com",
+                "www.youtube-nocookie.com"
+            ];
 
-                if (
-                    parsedUrl.pathname.startsWith("/embed/") ||
-                    parsedUrl.pathname.startsWith("/shorts/")
-                ) {
-                    return parsedUrl.pathname.split("/")[2];
-                }
+            if (!validHosts.includes(hostname)) {
+                return null;
+            }
+
+            if (parsedUrl.pathname === "/watch") {
+                return parsedUrl.searchParams.get("v");
+            }
+
+            const parts = parsedUrl.pathname.split("/");
+
+            if (
+                ["embed", "shorts", "live"].includes(parts[1])
+            ) {
+                return parts[2] || null;
             }
 
             return null;
@@ -66,89 +134,170 @@ function App() {
         }
     };
 
-    // Apply video state received from WebSocket
-    const applyVideoState = (state) => {
-        if (!state) return;
+    // Prevent remote player actions from being broadcast as host actions.
+    const suppressRemoteEvents = () => {
+        applyingRemoteUpdate.current = true;
 
-        setVideoState(state);
-
-        const player = playerRef.current;
-
-        if (state.videoId) {
-            let currentVideoId = null;
-
-            try {
-                currentVideoId = player?.getVideoData()?.video_id;
-            } catch {
-                currentVideoId = null;
-            }
-
-            if (!player || currentVideoId !== state.videoId) {
-                playerRef.current = null;
-                setVideoId(state.videoId);
-                return;
-            }
+        if (remoteUpdateTimeout.current) {
+            clearTimeout(remoteUpdateTimeout.current);
         }
 
-        if (!player) return;
+        remoteUpdateTimeout.current = setTimeout(() => {
+            applyingRemoteUpdate.current = false;
+            remoteUpdateTimeout.current = null;
+        }, 1200);
+    };
+
+    // Synchronize the YouTube player with room state.
+    const syncPlayer = (state) => {
+        const player = playerRef.current;
+        const YT = window.YT;
+
+        if (!player || !state || !YT?.PlayerState) {
+            return;
+        }
+
+        if (!state.videoId) return;
 
         try {
-            const iframe = player.getIframe();
+            suppressRemoteEvents();
 
-            if (!iframe || !iframe.isConnected) return;
+            const currentVideoId =
+                player.getVideoData()?.video_id;
 
-            applyingRemoteUpdate.current = true;
+            // Different video: load or cue it first.
+            if (currentVideoId !== state.videoId) {
+                const options = {
+                    videoId: state.videoId,
+                    startSeconds: Math.max(
+                        0,
+                        Number(state.currentTime) || 0
+                    )
+                };
 
-            player.seekTo(state.currentTime || 0, true);
+                if (state.playing) {
+                    player.loadVideoById(options);
+                } else {
+                    player.cueVideoById(options);
+                }
 
-            if (state.playing) {
+                return;
+            }
+
+            // Same video: synchronize playback position.
+            if (typeof state.currentTime === "number") {
+                const currentTime = player.getCurrentTime();
+
+                if (
+                    Number.isFinite(currentTime) &&
+                    Math.abs(currentTime - state.currentTime) > 1.5
+                ) {
+                    player.seekTo(state.currentTime, true);
+                }
+            }
+
+            const playerStatus = player.getPlayerState();
+
+            if (
+                state.playing &&
+                playerStatus !== YT.PlayerState.PLAYING &&
+                playerStatus !== YT.PlayerState.BUFFERING
+            ) {
                 player.playVideo();
-            } else {
+            } else if (
+                !state.playing &&
+                playerStatus !== YT.PlayerState.PAUSED &&
+                playerStatus !== YT.PlayerState.CUED
+            ) {
                 player.pauseVideo();
             }
 
-            setTimeout(() => {
-                applyingRemoteUpdate.current = false;
-            }, 700);
-
         } catch (err) {
+            console.error("Player synchronization error:", err);
             applyingRemoteUpdate.current = false;
-            console.error("Playback synchronization error:", err);
         }
     };
 
-    // Receive video updates
+    // Apply video updates received from the backend.
+    const applyVideoState = (state) => {
+        console.log("REMOTE VIDEO STATE:", state);
+
+        if (!state || !state.videoId) return;
+
+        videoStateRef.current = state;
+        setVideoState(state);
+
+        if (state.videoId !== videoIdRef.current) {
+            videoIdRef.current = state.videoId;
+            setVideoId(state.videoId);
+            return;
+        }
+
+        syncPlayer(state);
+    };
+
     const handleVideoUpdate = (state) => {
         applyVideoState(state);
     };
 
-    // Receive chat messages
     const handleChatReceived = (message) => {
         setChatMessages((previous) => [...previous, message]);
     };
 
-    // Connect to room
-    const connectToRoom = (session) => {
+    // Connect to a room.
+    const connectToRoom = (session, onReady) => {
         setRoomId(session.roomId);
         setRole(session.role);
 
+        roleRef.current = session.role;
+        roomIdRef.current = session.roomId;
+
         setChatMessages([]);
         setVideoState(null);
+        videoStateRef.current = null;
+
         setVideoId("");
-        playerRef.current = null;
+        videoIdRef.current = "";
+
+        setYoutubeUrl("");
+        setError("");
 
         connectWebSocket(
             session.roomId,
             session.token,
             handleVideoUpdate,
-            handleChatReceived
+            handleChatReceived,
+            onReady
         );
 
         setConnected(true);
-        setError("");
     };
 
-    // Create room
+    // Fetch the latest room video after WebSocket subscription.
+    const fetchLatestVideo = async (id) => {
+        try {
+            const response = await fetch(
+                `${API_URL}/api/rooms/${encodeURIComponent(id)}/video`
+            );
+
+            if (response.status === 204) return;
+
+            if (!response.ok) {
+                throw new Error("Unable to retrieve room video.");
+            }
+
+            const latestState = await response.json();
+
+            if (latestState) {
+                applyVideoState(latestState);
+            }
+        } catch (err) {
+            console.error("Initial video fetch error:", err);
+            setError(err.message);
+        }
+    };
+
+    // Create room.
     const createRoom = async () => {
         if (!username.trim()) {
             setError("Please enter your username.");
@@ -169,7 +318,10 @@ function App() {
             }
 
             const session = await response.json();
-            connectToRoom(session);
+
+            connectToRoom(session, () => {
+                console.log("Host WebSocket subscription ready.");
+            });
 
         } catch (err) {
             setError(err.message);
@@ -178,7 +330,7 @@ function App() {
         }
     };
 
-    // Join room
+    // Join room.
     const joinRoom = async () => {
         if (!username.trim() || !roomId.trim()) {
             setError("Enter your username and room ID.");
@@ -189,8 +341,10 @@ function App() {
             setLoading(true);
             setError("");
 
+            const joiningRoomId = roomId.trim();
+
             const response = await fetch(
-                `${API_URL}/api/rooms/${encodeURIComponent(roomId.trim())}/join?username=${encodeURIComponent(username.trim())}`,
+                `${API_URL}/api/rooms/${encodeURIComponent(joiningRoomId)}/join?username=${encodeURIComponent(username.trim())}`,
                 { method: "POST" }
             );
 
@@ -200,20 +354,11 @@ function App() {
 
             const session = await response.json();
 
-            connectToRoom(session);
+            connectToRoom(session, () => {
+                console.log("Participant WebSocket subscription ready.");
 
-            // Fetch latest video state
-            const videoResponse = await fetch(
-                `${API_URL}/api/rooms/${encodeURIComponent(session.roomId)}/video`
-            );
-
-            if (videoResponse.ok && videoResponse.status !== 204) {
-                const latestState = await videoResponse.json();
-
-                if (latestState) {
-                    applyVideoState(latestState);
-                }
-            }
+                fetchLatestVideo(session.roomId);
+            });
 
         } catch (err) {
             setError(err.message);
@@ -222,7 +367,7 @@ function App() {
         }
     };
 
-    // Load YouTube video
+    // Host or moderator loads a video.
     const loadYouTubeVideo = () => {
         if (!canControl) {
             setError("You do not have permission to change videos.");
@@ -230,8 +375,6 @@ function App() {
         }
 
         const extractedId = extractVideoId(youtubeUrl.trim());
-
-        console.log("Extracted YouTube Video ID:", extractedId);
 
         if (!extractedId) {
             setError("Please enter a valid YouTube URL.");
@@ -246,102 +389,200 @@ function App() {
             currentTime: 0
         };
 
-        playerRef.current = null;
+        videoIdRef.current = extractedId;
+        videoStateRef.current = newState;
 
-        setVideoState(newState);
         setVideoId(extractedId);
+        setVideoState(newState);
 
-        sendVideoUpdate(roomId, newState);
+        sendVideoUpdate(roomIdRef.current, newState);
     };
 
-    // YouTube player ready
-    const onPlayerReady = (event) => {
-        playerRef.current = event.target;
-
-        console.log("YouTube player is ready.");
-        console.log("YouTube iframe:", event.target.getIframe()?.src);
-
-        if (videoState) {
-            applyVideoState(videoState);
-        }
-    };
-
-    // YouTube player error
-    const onPlayerError = (event) => {
-        console.error("YouTube Player Error Code:", event.data);
-
-        const messages = {
-            2: "Invalid YouTube video ID.",
-            5: "YouTube HTML5 player error.",
-            100: "Video not found or removed.",
-            101: "Video owner does not allow embedding.",
-            150: "Video owner does not allow embedding.",
-            153: "YouTube could not identify the embedded player request. Check browser referrer settings."
-        };
-
-        setError(
-            messages[event.data] ||
-            `YouTube player error. Error code: ${event.data}`
-        );
-    };
-
-    // Play and pause synchronization
-    const onPlayerStateChange = (event) => {
-        if (!canControl || applyingRemoteUpdate.current) {
-            return;
-        }
-
-        try {
-            const player = event.target;
-
-            const newState = {
-                videoId: player.getVideoData()?.video_id || videoId,
-                playing: event.data === 1,
-                currentTime: player.getCurrentTime()
-            };
-
-            setVideoState(newState);
-            sendVideoUpdate(roomId, newState);
-
-        } catch (err) {
-            console.error("Player state error:", err);
-        }
-    };
-
-    // Periodically synchronize playback
+    // Initialize YouTube player whenever video ID changes.
     useEffect(() => {
-        if (!connected || !canControl || !videoId) {
-            return;
-        }
+        if (!videoId || !playerContainerRef.current) return;
+
+        let cancelled = false;
+        let createdPlayer = null;
+
+        loadYouTubeAPI()
+            .then((YT) => {
+                if (cancelled || !playerContainerRef.current) return;
+
+                createdPlayer = new YT.Player(
+                    playerContainerRef.current,
+                    {
+                        width: "100%",
+                        height: "390",
+                        videoId,
+
+                        playerVars: {
+                            autoplay: 0,
+                            controls: 1,
+                            enablejsapi: 1,
+                            origin: window.location.origin,
+                            playsinline: 1,
+                            rel: 0
+                        },
+
+                        events: {
+                            onReady: (event) => {
+                                if (cancelled) return;
+
+                                playerRef.current = event.target;
+
+                                const iframe = event.target.getIframe();
+
+                                iframe.setAttribute(
+                                    "referrerpolicy",
+                                    "strict-origin-when-cross-origin"
+                                );
+
+                                iframe.setAttribute(
+                                    "allow",
+                                    "autoplay; encrypted-media; picture-in-picture; fullscreen"
+                                );
+
+                                iframe.setAttribute(
+                                    "title",
+                                    "YouTube Watch Party Video"
+                                );
+
+                                console.log("YouTube player ready.");
+
+                                const latestState = videoStateRef.current;
+
+                                if (latestState?.videoId === videoId) {
+                                    syncPlayer(latestState);
+                                }
+                            },
+
+                            onStateChange: (event) => {
+                                if (cancelled) return;
+
+                                if (applyingRemoteUpdate.current) {
+                                    return;
+                                }
+
+                                if (
+                                    !["HOST", "MODERATOR"].includes(
+                                        roleRef.current
+                                    )
+                                ) {
+                                    return;
+                                }
+
+                                const playing =
+                                    event.data === YT.PlayerState.PLAYING;
+
+                                const paused =
+                                    event.data === YT.PlayerState.PAUSED;
+
+                                if (!playing && !paused) return;
+
+                                const state = {
+                                    videoId,
+                                    playing,
+                                    currentTime: event.target.getCurrentTime()
+                                };
+
+                                videoStateRef.current = state;
+                                setVideoState(state);
+
+                                sendVideoUpdate(
+                                    roomIdRef.current,
+                                    state
+                                );
+
+                                console.log(
+                                    "HOST PLAYBACK UPDATE:",
+                                    state
+                                );
+                            },
+
+                            onError: (event) => {
+                                console.error(
+                                    "YouTube player error:",
+                                    event.data
+                                );
+
+                                setError(
+                                    `YouTube player error: ${event.data}`
+                                );
+                            }
+                        }
+                    }
+                );
+            })
+            .catch((err) => {
+                console.error("YouTube API error:", err);
+                setError("Unable to load YouTube player.");
+            });
+
+        return () => {
+            cancelled = true;
+
+            if (createdPlayer) {
+                try {
+                    createdPlayer.destroy();
+                } catch (err) {
+                    console.error("Player cleanup error:", err);
+                }
+            }
+
+            if (playerRef.current === createdPlayer) {
+                playerRef.current = null;
+            }
+
+            if (remoteUpdateTimeout.current) {
+                clearTimeout(remoteUpdateTimeout.current);
+                remoteUpdateTimeout.current = null;
+            }
+
+            applyingRemoteUpdate.current = false;
+        };
+    }, [videoId]);
+
+    // Periodically synchronize playback position from host/moderator.
+    useEffect(() => {
+        if (!connected || !canControl || !videoId) return;
 
         const interval = setInterval(() => {
             const player = playerRef.current;
+            const YT = window.YT;
 
-            if (!player) return;
+            if (!player || !YT?.PlayerState) return;
+            if (applyingRemoteUpdate.current) return;
 
             try {
-                const iframe = player.getIframe();
+                const status = player.getPlayerState();
 
-                if (!iframe || !iframe.isConnected) return;
+                if (
+                    status !== YT.PlayerState.PLAYING &&
+                    status !== YT.PlayerState.PAUSED
+                ) {
+                    return;
+                }
 
-                const newState = {
-                    videoId: player.getVideoData()?.video_id || videoId,
-                    playing: player.getPlayerState() === 1,
+                const state = {
+                    videoId,
+                    playing: status === YT.PlayerState.PLAYING,
                     currentTime: player.getCurrentTime()
                 };
 
-                sendVideoUpdate(roomId, newState);
+                videoStateRef.current = state;
+
+                sendVideoUpdate(roomId, state);
 
             } catch (err) {
-                console.error("Playback update error:", err);
+                console.error("Playback sync error:", err);
             }
         }, 2000);
 
         return () => clearInterval(interval);
-
     }, [connected, canControl, videoId, roomId]);
 
-    // Send chat message
+    // Send chat message.
     const handleSendMessage = (event) => {
         event.preventDefault();
 
@@ -357,39 +598,75 @@ function App() {
         setChatInput("");
     };
 
-    // Leave room
+    // Copy room ID.
+    const copyRoomId = async () => {
+        try {
+            await navigator.clipboard.writeText(roomId);
+        } catch (err) {
+            console.error("Copy failed:", err);
+            setError("Unable to copy room ID.");
+        }
+    };
+
+    // Leave room.
     const leaveRoom = () => {
         disconnectWebSocket();
+
+        if (remoteUpdateTimeout.current) {
+            clearTimeout(remoteUpdateTimeout.current);
+            remoteUpdateTimeout.current = null;
+        }
+
+        if (playerRef.current) {
+            try {
+                playerRef.current.destroy();
+            } catch (err) {
+                console.error(err);
+            }
+
+            playerRef.current = null;
+        }
 
         setConnected(false);
         setRoomId("");
         setRole("");
 
+        roleRef.current = "";
+        roomIdRef.current = "";
+
         setVideoId("");
+        videoIdRef.current = "";
+
         setVideoState(null);
+        videoStateRef.current = null;
 
         setChatMessages([]);
         setChatInput("");
         setYoutubeUrl("");
 
-        playerRef.current = null;
         applyingRemoteUpdate.current = false;
 
         setError("");
     };
 
-    // YouTube player configuration
-    const youtubeOptions = {
-        height: "390",
-        width: "640",
-        playerVars: {
-            autoplay: 0,
-            controls: 1,
-            modestbranding: 1,
-            rel: 0,
-            origin: window.location.origin
-        }
-    };
+    // Cleanup on unmount.
+    useEffect(() => {
+        return () => {
+            disconnectWebSocket();
+
+            if (remoteUpdateTimeout.current) {
+                clearTimeout(remoteUpdateTimeout.current);
+            }
+
+            if (playerRef.current) {
+                try {
+                    playerRef.current.destroy();
+                } catch (err) {
+                    console.error(err);
+                }
+            }
+        };
+    }, []);
 
     return (
         <div className="app-container">
@@ -465,11 +742,7 @@ function App() {
                             Connected as <strong>{role}</strong>
                         </p>
 
-                        <button
-                            onClick={() => {
-                                navigator.clipboard.writeText(roomId);
-                            }}
-                        >
+                        <button onClick={copyRoomId}>
                             Copy Room ID
                         </button>
 
@@ -489,7 +762,14 @@ function App() {
                                     type="text"
                                     placeholder="Paste YouTube video URL"
                                     value={youtubeUrl}
-                                    onChange={(e) => setYoutubeUrl(e.target.value)}
+                                    onChange={(e) =>
+                                        setYoutubeUrl(e.target.value)
+                                    }
+                                    onKeyDown={(e) => {
+                                        if (e.key === "Enter") {
+                                            loadYouTubeVideo();
+                                        }
+                                    }}
                                 />
 
                                 <button onClick={loadYouTubeVideo}>
@@ -507,21 +787,15 @@ function App() {
 
                         {videoId ? (
                             <div className="youtube-player">
-                               <YouTube
-                                   key={videoId}
-                                   videoId={videoId}
-                                   opts={youtubeOptions}
-                                   onReady={onPlayerReady}
-                                   onStateChange={onPlayerStateChange}
-                                   onError={onPlayerError}
-                                   iframeClassName="youtube-iframe"
-                                   title="YouTube Watch Party Video"
-                                   referrerPolicy="strict-origin-when-cross-origin"
-                               />
+                                <div
+                                    id="youtube-player"
+                                    ref={playerContainerRef}
+                                />
                             </div>
                         ) : (
                             <div className="empty-video">
                                 <h3>No video playing</h3>
+
                                 <p>
                                     Waiting for the host to load a YouTube video.
                                 </p>
@@ -535,12 +809,14 @@ function App() {
 
                         <div className="chat-messages">
                             {chatMessages.length === 0 ? (
-                                <p>No messages yet. Start the conversation!</p>
+                                <p>
+                                    No messages yet. Start the conversation!
+                                </p>
                             ) : (
                                 chatMessages.map((message, index) => (
                                     <div
                                         className="chat-message"
-                                        key={index}
+                                        key={message.id || index}
                                     >
                                         <strong>
                                             {message.sender || "Participant"}
@@ -560,7 +836,9 @@ function App() {
                                 type="text"
                                 placeholder="Type a message..."
                                 value={chatInput}
-                                onChange={(e) => setChatInput(e.target.value)}
+                                onChange={(e) =>
+                                    setChatInput(e.target.value)
+                                }
                             />
 
                             <button type="submit">
@@ -571,6 +849,7 @@ function App() {
 
                 </div>
             )}
+
         </div>
     );
 }

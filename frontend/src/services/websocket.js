@@ -3,28 +3,44 @@ import { Client } from "@stomp/stompjs";
 import SockJS from "sockjs-client";
 
 let stompClient = null;
+let activeRoomId = null;
+let pendingMessages = [];
 
 export const connectWebSocket = (
     roomId,
     token,
-    onMessageReceived,
-    onChatReceived
+    onVideoReceived,
+    onChatReceived,
+    onConnected
 ) => {
+    disconnectWebSocket();
+
+    activeRoomId = roomId;
+
     stompClient = new Client({
-        webSocketFactory: () => new SockJS("http://localhost:8080/ws"),
+        webSocketFactory: () =>
+            new SockJS("http://localhost:8080/ws"),
 
         connectHeaders: {
-            roomId: roomId,
-            token: token
+            roomId,
+            token
         },
 
+        reconnectDelay: 3000,
+        heartbeatIncoming: 10000,
+        heartbeatOutgoing: 10000,
+
         onConnect: () => {
-            console.log("Connected to Watch Party!");
+            console.log("WebSocket connected:", roomId);
 
             stompClient.subscribe(
                 `/topic/room/${roomId}/video`,
                 (message) => {
-                    onMessageReceived(JSON.parse(message.body));
+                    try {
+                        onVideoReceived(JSON.parse(message.body));
+                    } catch (error) {
+                        console.error("Invalid video message:", error);
+                    }
                 }
             );
 
@@ -32,46 +48,82 @@ export const connectWebSocket = (
                 stompClient.subscribe(
                     `/topic/room/${roomId}/chat`,
                     (message) => {
-                        onChatReceived(JSON.parse(message.body));
+                        try {
+                            onChatReceived(JSON.parse(message.body));
+                        } catch (error) {
+                            console.error("Invalid chat message:", error);
+                        }
                     }
                 );
+            }
+
+            // Send queued messages after subscribing.
+            const queued = [...pendingMessages];
+            pendingMessages = [];
+
+            queued.forEach((item) => {
+                publishMessage(item.destination, item.body);
+            });
+
+            if (onConnected) {
+                onConnected();
             }
         },
 
         onStompError: (frame) => {
-            console.error("STOMP error:", frame.headers["message"]);
+            console.error("STOMP error:", frame.headers.message);
             console.error(frame.body);
         },
 
         onWebSocketError: (error) => {
             console.error("WebSocket error:", error);
+        },
+
+        onDisconnect: () => {
+            console.log("WebSocket disconnected");
         }
     });
 
     stompClient.activate();
 };
 
-export const sendVideoUpdate = (roomId, videoState) => {
-    if (stompClient?.connected) {
-        stompClient.publish({
-            destination: `/app/room/${roomId}/video`,
-            body: JSON.stringify(videoState)
-        });
+const publishMessage = (destination, body) => {
+    if (!stompClient || !stompClient.connected) {
+        pendingMessages.push({ destination, body });
+        return;
     }
+
+    stompClient.publish({
+        destination,
+        body
+    });
+};
+
+export const sendVideoUpdate = (roomId, videoState) => {
+    if (roomId !== activeRoomId) return;
+
+    publishMessage(
+        `/app/room/${roomId}/video`,
+        JSON.stringify(videoState)
+    );
 };
 
 export const sendChatMessage = (roomId, chatMessage) => {
-    if (stompClient?.connected) {
-        stompClient.publish({
-            destination: `/app/room/${roomId}/chat`,
-            body: JSON.stringify(chatMessage)
-        });
-    }
+    if (roomId !== activeRoomId) return;
+
+    publishMessage(
+        `/app/room/${roomId}/chat`,
+        JSON.stringify(chatMessage)
+    );
 };
 
 export const disconnectWebSocket = () => {
+    pendingMessages = [];
+    activeRoomId = null;
+
     if (stompClient) {
-        stompClient.deactivate();
+        const client = stompClient;
         stompClient = null;
+        client.deactivate();
     }
 };
