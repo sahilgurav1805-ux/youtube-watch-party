@@ -1,0 +1,177 @@
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    font-family: Arial, sans-serif;
+    background: #10111b;
+    color: #f5f5f5;
+}
+
+button,
+input {
+    font: inherit;
+}
+
+.app {
+    width: min(1100px, 94%);
+    margin: 0 auto;
+    padding: 30px 0;
+}
+
+h1 {
+    text-align: center;
+    color: #a78bfa;
+    font-size: 32px;
+}
+
+.app > p {
+    text-align: center;
+    color: #aaa;
+    margin-bottom: 30px;
+}
+
+.room-panel,
+.video-panel,
+.chat-panel {
+    background: #1c1d2b;
+    border: 1px solid #34354a;
+    border-radius: 14px;
+    padding: 24px;
+    margin-bottom: 24px;
+}
+
+.room-panel h3 {
+    color: #a78bfa;
+}
+
+input {
+    background: #292a3b;
+    color: white;
+    border: 1px solid #45465e;
+    border-radius: 8px;
+    padding: 12px;
+    margin: 8px 8px 8px 0;
+    outline: none;
+}
+
+input:focus {
+    border-color: #a78bfa;
+}
+
+button {
+    background: #7c3aed;
+    color: white;
+    border: none;
+    border-radius: 8px;
+    padding: 12px 18px;
+    margin: 8px 8px 8px 0;
+    cursor: pointer;
+    transition: background 0.2s;
+}
+
+button:hover {
+    background: #6d28d9;
+}
+
+button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.video-panel h2,
+.chat-panel h2 {
+    color: #c4b5fd;
+    margin-top: 0;
+}
+
+.video-panel iframe {
+    width: 100%;
+    max-width: 850px;
+    aspect-ratio: 16 / 9;
+    display: block;
+    margin: 20px auto;
+    border: none;
+    border-radius: 12px;
+}
+
+.chat-panel {
+    max-width: 850px;
+    margin: 0 auto 30px;
+}
+
+.chat-messages {
+    height: 320px;
+    overflow-y: auto;
+    background: #141522;
+    border: 1px solid #34354a;
+    border-radius: 10px;
+    padding: 16px;
+    margin-bottom: 16px;
+}
+
+.chat-message {
+    width: fit-content;
+    max-width: 80%;
+    background: #292a40;
+    border-radius: 10px;
+    padding: 10px 14px;
+    margin-bottom: 12px;
+    overflow-wrap: anywhere;
+}
+
+.chat-message strong {
+    color: #a78bfa;
+    font-size: 13px;
+}
+
+.chat-message p {
+    margin: 6px 0 0;
+    color: #eee;
+}
+
+.chat-panel form {
+    display: flex;
+    gap: 10px;
+}
+
+.chat-panel form input {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+}
+
+.chat-panel form button {
+    margin: 0;
+}
+
+@media (max-width: 600px) {
+    .app {
+        width: 94%;
+        padding-top: 15px;
+    }
+
+    h1 {
+        font-size: 25px;
+    }
+
+    .room-panel,
+    .video-panel,
+    .chat-panel {
+        padding: 16px;
+    }
+
+    .chat-panel form {
+        flex-direction: column;
+    }
+
+    .chat-panel form button {
+        width: 100%;
+    }
+
+    .chat-messages {
+        height: 260px;
+    }
+}
